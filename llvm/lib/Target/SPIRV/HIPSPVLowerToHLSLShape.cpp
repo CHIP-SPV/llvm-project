@@ -285,6 +285,8 @@ class BufferArgRewriter {
   SmallVector<Instruction *, 8> Accesses;
   SmallVector<ICmpInst *, 4> Compares;
   SmallSetVector<Instruction *, 8> Derived;
+  // The runtime's i64 byte offset of Arg, set by run().
+  Instruction *ArgBase = nullptr;
 
 public:
   /// The last user collect() looked at: the one it rejected after a failure.
@@ -364,6 +366,14 @@ private:
       return ConstantInt::get(IdxTy, 0);
     if (isa<PoisonValue, UndefValue>(V))
       return PoisonValue::get(IdxTy);
+    // Null, relative to Arg: ArgBase plus it is the null argument offset.
+    if (isa<ConstantPointerNull>(V) && IdxTy->isIntegerTy(64)) {
+      Value *&N = Offset[V];
+      if (!N)
+        N = IRBuilder<>(ArgBase->getNextNode())
+                .CreateSub(ConstantInt::get(IdxTy, NullArgOffset), ArgBase);
+      return N;
+    }
     if (auto It = Offset.find(V); It != Offset.end())
       return It->second;
     auto *I = dyn_cast<Instruction>(V);
@@ -452,6 +462,7 @@ public:
   bool run(Function &NewF, unsigned Binding, Instruction *Base) {
     if (!collect(&Arg))
       return false;
+    ArgBase = Base;
     Type *IdxTy = DL.getIndexType(Arg.getType());
     // Arg is aligned to its elements, so Base is a whole number of them.
     IRBuilder<> BB(Base->getNextNode());
