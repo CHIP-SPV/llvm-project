@@ -183,8 +183,8 @@ static uint64_t countLeaves(Type *T) {
 static void copyLeaves(IRBuilder<> &B, Type *T, Value *Src, Value *Dst,
                        SmallVectorImpl<Value *> &Idx, Type *RootTy) {
   if (isPlainDataTy(T)) {
-    B.CreateStore(B.CreateLoad(T, B.CreateInBoundsGEP(RootTy, Src, Idx)),
-                  B.CreateInBoundsGEP(RootTy, Dst, Idx));
+    Value *V = B.CreateLoad(T, B.CreateInBoundsGEP(RootTy, Src, Idx));
+    B.CreateStore(V, B.CreateInBoundsGEP(RootTy, Dst, Idx));
     return;
   }
   uint64_t Leaves = countLeaves(T);
