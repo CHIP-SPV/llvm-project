@@ -1,7 +1,6 @@
 ; Kernels the pass cannot express are diagnosed; the module stays valid.
 ; RUN: not opt -mtriple=spirv64-unknown-chipstar-shadervulkan -passes=hipspv-lower-to-hlsl-shape,verify -S %s 2>&1 | FileCheck %s
 
-; CHECK-DAG: error: {{.*}} in function self_store {{.*}}: unsupported use of pointer argument 0
 ; CHECK-DAG: error: {{.*}} in function load_ptr {{.*}}: unsupported use of pointer argument 0
 ; CHECK-DAG: error: {{.*}} in function local_arg {{.*}}: unsupported argument 0
 ; CHECK-DAG: error: {{.*}} in function bool_vec {{.*}}: unsupported argument 0

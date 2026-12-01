@@ -15,7 +15,7 @@
 // - each argument becomes a field of one push constant block: a scalar its
 //   value (a bool as i8), a struct passed by value its contents (copied to a
 //   local the kernel may write), a pointer its byte offset into its buffer
-//   (an i64);
+//   (an i64, followed by its address when the kernel uses that);
 // - OpenCL work-item builtins become the matching llvm.spv intrinsics.
 // The work-group size of kernels without reqd_work_group_size, and
 // get_local_size outside the body of a kernel with it, are spec constants 0-2:
@@ -274,6 +274,21 @@ static void scalarizeUnalignedVectorAccesses(Function &F) {
   }
 }
 
+// Whether every pointer V may be is null or derived from a buffer argument.
+static bool isBufferArgPtr(Value *V, function_ref<bool(Argument &)> IsBuffer) {
+  SmallVector<const Value *, 4> Objs;
+  getUnderlyingObjects(V, Objs);
+  return all_of(Objs, [&](const Value *O) {
+    if (isa<ConstantPointerNull, UndefValue>(O))
+      return true;
+    if (auto *A = dyn_cast<Argument>(O))
+      return IsBuffer(const_cast<Argument &>(*A));
+    auto *ITP = dyn_cast<IntToPtrInst>(O);
+    auto *Src = ITP ? dyn_cast<PtrToIntInst>(ITP->getOperand(0)) : nullptr;
+    return Src && isBufferArgPtr(Src->getOperand(0), IsBuffer);
+  });
+}
+
 namespace {
 // Rewrites the accesses through one pointer argument as accesses to an
 // element of a storage buffer, viewed as an array of each access type.
@@ -282,11 +297,16 @@ class BufferArgRewriter {
   Argument &Arg;
   // Byte offset from Arg of every pointer derived from it, in the index type.
   DenseMap<Value *, Value *> Offset;
+  // The same for the address of every pointer derived from Arg.
+  DenseMap<Value *, Value *> Address;
   SmallVector<Instruction *, 8> Accesses;
   SmallVector<ICmpInst *, 4> Compares;
   SmallSetVector<Instruction *, 8> Derived;
-  // The runtime's i64 byte offset of Arg, set by run().
+  // ptrtoint / ptrtoaddr of a derived pointer that have an integer use.
+  SmallSetVector<Instruction *, 4> IntUses;
+  // The runtime's i64 byte offset of Arg and, if it passes one, address.
   Instruction *ArgBase = nullptr;
+  Instruction *ArgAddr = nullptr;
 
 public:
   /// The last user collect() looked at: the one it rejected after a failure.
@@ -330,19 +350,17 @@ private:
            cast<GetElementPtrInst>(I)->getPointerOperand() == V)) {
         if (Derived.insert(I) && !collect(I))
           return false;
-      } else if (auto *PTI = dyn_cast<PtrToIntInst>(I);
-                 PTI && PTI->getType()->getScalarSizeInBits() ==
-                            DL.getPointerTypeSizeInBits(V->getType())) {
-        // Pointer arguments arrive as inttoptr(ptrtoint(arg)) after coercion.
-        if (!Derived.insert(PTI))
+      } else if (isa<PtrToIntInst, PtrToAddrInst>(I)) {
+        if (!Derived.insert(I))
           continue;
-        for (User *PU : PTI->users()) {
+        // Pointer arguments arrive as inttoptr(ptrtoint(arg)) after coercion.
+        bool Full = I->getType()->getScalarSizeInBits() ==
+                    DL.getPointerTypeSizeInBits(V->getType());
+        for (User *PU : I->users()) {
           auto *ITP = dyn_cast<IntToPtrInst>(PU);
-          if (!ITP) {
-            Unsupported = dyn_cast<Instruction>(PU);
-            return false;
-          }
-          if (Derived.insert(ITP) && !collect(ITP))
+          if (!ITP || !Full)
+            IntUses.insert(I);
+          else if (Derived.insert(ITP) && !collect(ITP))
             return false;
         }
       } else if (auto *Cmp = dyn_cast<ICmpInst>(I)) {
@@ -360,14 +378,19 @@ private:
     return true;
   }
 
-  // The byte offset of V from Arg, or null if V is not derived from it.
-  Value *offsetOf(Value *V, Type *IdxTy) {
+  // The byte offset of V from Arg, or null if V is not derived from it. With
+  // Addr, the address of V instead: Arg's address plus that offset, and 0 for
+  // null.
+  Value *offsetOf(Value *V, Type *IdxTy, bool Addr = false) {
+    auto &Offset = Addr ? Address : this->Offset;
     if (V == &Arg)
-      return ConstantInt::get(IdxTy, 0);
+      return Addr ? static_cast<Value *>(ArgAddr) : ConstantInt::get(IdxTy, 0);
     if (isa<PoisonValue, UndefValue>(V))
       return PoisonValue::get(IdxTy);
-    // Null, relative to Arg: ArgBase plus it is the null argument offset.
     if (isa<ConstantPointerNull>(V) && IdxTy->isIntegerTy(64)) {
+      if (Addr)
+        return ConstantInt::get(IdxTy, 0);
+      // Null, relative to Arg: ArgBase plus it is the null argument offset.
       Value *&N = Offset[V];
       if (!N)
         N = IRBuilder<>(ArgBase->getNextNode())
@@ -385,7 +408,7 @@ private:
                                  Phi->getIterator());
       Offset[V] = NP;
       for (auto [In, BB] : zip(Phi->incoming_values(), Phi->blocks())) {
-        Value *O = offsetOf(In, IdxTy);
+        Value *O = offsetOf(In, IdxTy, Addr);
         if (!O)
           return Offset[V] = nullptr;
         NP->addIncoming(O, BB);
@@ -393,18 +416,19 @@ private:
       return NP;
     }
     if (auto *Sel = dyn_cast<SelectInst>(I)) {
-      Value *T = offsetOf(Sel->getTrueValue(), IdxTy);
-      Value *F = T ? offsetOf(Sel->getFalseValue(), IdxTy) : nullptr;
+      Value *T = offsetOf(Sel->getTrueValue(), IdxTy, Addr);
+      Value *F = T ? offsetOf(Sel->getFalseValue(), IdxTy, Addr) : nullptr;
       if (F)
         Base = IRBuilder<>(Sel).CreateSelect(Sel->getCondition(), T, F);
     } else if (auto *ITP = dyn_cast<IntToPtrInst>(I)) {
-      Base = offsetOf(cast<PtrToIntInst>(ITP->getOperand(0))->getOperand(0),
-                      IdxTy);
+      Base = offsetOf(cast<Instruction>(ITP->getOperand(0))->getOperand(0),
+                      IdxTy, Addr);
     } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(I)) {
-      Base = offsetOf(ASC->getPointerOperand(), IdxTy);
+      Base = offsetOf(ASC->getPointerOperand(), IdxTy, Addr);
     } else if (auto *G = dyn_cast<GetElementPtrInst>(I)) {
       Value *Off = gepByteOffset(cast<GEPOperator>(G), IdxTy, G);
-      Value *PO = Off ? offsetOf(G->getPointerOperand(), IdxTy) : nullptr;
+      Value *PO =
+          Off ? offsetOf(G->getPointerOperand(), IdxTy, Addr) : nullptr;
       if (PO)
         Base = match(PO, m_Zero()) ? Off : IRBuilder<>(G).CreateAdd(PO, Off);
     }
@@ -435,15 +459,21 @@ private:
   // The comparison Cmp makes, on byte offsets, or null.
   Value *compareOffsets(ICmpInst *Cmp, Value *Base, Type *IdxTy) {
     Value *L = Cmp->getOperand(0), *R = Cmp->getOperand(1);
-    if (isa<ConstantPointerNull>(L))
+    CmpInst::Predicate Pred = Cmp->getPredicate();
+    if (isa<ConstantPointerNull>(L)) {
       std::swap(L, R);
+      Pred = Cmp->getSwappedPredicate();
+    }
     IRBuilder<> B(Cmp);
     Value *LO = offsetOf(L, IdxTy);
     if (!LO)
       return nullptr;
     if (isa<ConstantPointerNull>(R)) {
-      if (!Cmp->isEquality())
-        return nullptr;
+      if (!Cmp->isEquality()) {
+        // Null's address is 0.
+        Value *A = ArgAddr ? offsetOf(L, IdxTy, true) : nullptr;
+        return A ? B.CreateICmp(Pred, A, B.getInt64(0)) : nullptr;
+      }
       Value *Off = match(LO, m_Zero())
                        ? Base
                        : B.CreateAdd(Base, B.CreateSExtOrTrunc(LO, B.getInt64Ty()));
@@ -456,13 +486,61 @@ private:
 public:
   BufferArgRewriter(const DataLayout &DL, Argument &Arg) : DL(DL), Arg(Arg) {}
 
-  // Replaces the accesses through Arg with accesses to the buffer at Binding,
-  // whose byte offset the i64 Base holds. Returns false if they are not all
-  // element accesses; the function may then contain dead index computations.
-  bool run(Function &NewF, unsigned Binding, Instruction *Base) {
-    if (!collect(&Arg))
-      return false;
+  bool collect() { return collect(&Arg); }
+
+  // Whether V is Arg, null, or derived from Arg.
+  bool isLocal(Value *V) {
+    auto *I = dyn_cast<Instruction>(V);
+    return V == &Arg || isa<Constant>(V) || (I && Derived.contains(I));
+  }
+
+  // Whether the kernel needs the address of Arg: an integer use of a derived
+  // pointer, or a comparison with a pointer that is not derived from Arg.
+  bool needsAddress(function_ref<bool(Argument &)> IsBuffer) {
+    return !IntUses.empty() || any_of(Compares, [&](ICmpInst *C) {
+             return (C->isRelational() &&
+                     any_of(C->operands(), [](Value *Op) {
+                       return isa<ConstantPointerNull>(Op);
+                     })) ||
+                    any_of(C->operands(), [&](Value *Op) {
+               return !isLocal(Op) && isBufferArgPtr(Op, IsBuffer);
+             });
+           });
+  }
+
+  void setFields(Instruction *Base, Instruction *Addr) {
     ArgBase = Base;
+    ArgAddr = Addr;
+  }
+
+  // The address of V, or null if V is not derived from Arg.
+  Value *addressOf(Value *V) {
+    return offsetOf(V, DL.getIndexType(Arg.getType()), true);
+  }
+
+  ArrayRef<ICmpInst *> compares() { return Compares; }
+  void forget(ICmpInst *C) { erase(Compares, C); }
+
+  // Replaces the integer uses of derived pointers by their addresses.
+  bool lowerIntegerUses() {
+    Type *IdxTy = DL.getIndexType(Arg.getType());
+    for (Instruction *I : IntUses) {
+      Unsupported = I;
+      Value *A = offsetOf(I->getOperand(0), IdxTy, true);
+      if (!A)
+        return false;
+      IRBuilder<> B(I);
+      Value *R = B.CreateZExtOrTrunc(A, I->getType());
+      I->replaceUsesWithIf(R, [](Use &U) { return !isa<IntToPtrInst>(U.getUser()); });
+    }
+    return true;
+  }
+
+  // Replaces the accesses through Arg with accesses to the buffer at Binding,
+  // whose byte offset ArgBase holds. Returns false if they are not all
+  // element accesses; the function may then contain dead index computations.
+  bool run(Function &NewF, unsigned Binding) {
+    Instruction *Base = ArgBase;
     Type *IdxTy = DL.getIndexType(Arg.getType());
     // Arg is aligned to its elements, so Base is a whole number of them.
     IRBuilder<> BB(Base->getNextNode());
@@ -530,9 +608,17 @@ public:
                  {B.getInt32(0), B.getInt32(Binding), B.getInt32(1),
                   B.getInt32(0), NameGV});
     };
-    if (Accesses.empty())
-      HandleFor(Type::getInt32Ty(C));
     Type *PtrTy = PointerType::get(C, /*StorageBuffer=*/11);
+    if (Accesses.empty()) {
+      Value *H = HandleFor(Type::getInt32Ty(C));
+      // Without a use the binding is dropped, and the runtime would take the
+      // two-word field of an argument used only for its address for a struct.
+      if (ArgAddr) {
+        Value *P = B.CreateIntrinsic(PtrTy, Intrinsic::spv_resource_getpointer,
+                                     {H, B.getInt64(0)});
+        B.CreateLoad(B.getInt32Ty(), P)->setVolatile(true);
+      }
+    }
     for (auto [I, TX] : zip(Accesses, Idx)) {
       Value *P = IRBuilder<>(I).CreateIntrinsic(
           PtrTy, Intrinsic::spv_resource_getpointer,
@@ -543,13 +629,12 @@ public:
       Cmp->replaceAllUsesWith(New);
       Cmp->eraseFromParent();
     }
-    // Only derived pointers, possibly in cycles, use them now.
-    for (Instruction *I : Derived)
-      I->replaceAllUsesWith(PoisonValue::get(I->getType()));
-    for (Instruction *I : Derived)
-      I->eraseFromParent();
     return true;
   }
+
+  // The derived pointers, which only each other use once every argument ran;
+  // an instruction mixing arguments is derived from each of them.
+  ArrayRef<Instruction *> derived() { return Derived.getArrayRef(); }
 };
 } // namespace
 
@@ -635,6 +720,28 @@ static std::string findUnsupported(Function &G,
   return "";
 }
 
+// Stores of a pointer to global memory store its address instead, which the
+// host reads back as the pointer.
+static void storePointersAsAddresses(Function &F,
+                                     function_ref<bool(Argument &)> IsBuffer) {
+  for (Instruction &I : make_early_inc_range(instructions(F))) {
+    auto *St = dyn_cast<StoreInst>(&I);
+    if (!St || !St->getValueOperand()->getType()->isPointerTy() ||
+        St->getPointerAddressSpace() != /*CrossWorkgroup=*/1 ||
+        !isBufferArgPtr(St->getValueOperand(), IsBuffer))
+      continue;
+    IRBuilder<> B(St);
+    Type *IntTy = B.getIntNTy(
+        F.getParent()->getDataLayout().getPointerTypeSizeInBits(
+            St->getValueOperand()->getType()));
+    Value *A = B.CreatePtrToInt(St->getValueOperand(), IntTy);
+    StoreInst *New = B.CreateAlignedStore(A, St->getPointerOperand(),
+                                          St->getAlign(), St->isVolatile());
+    New->copyMetadata(*St);
+    St->eraseFromParent();
+  }
+}
+
 static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
   Module &M = *F.getParent();
   LLVMContext &C = M.getContext();
@@ -698,9 +805,23 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
     return A.getType()->isPointerTy() && !A.hasByValAttr() &&
            A.getType()->getPointerAddressSpace() == /*CrossWorkgroup=*/1;
   };
+  scalarizeUnalignedVectorAccesses(*NewF);
+  storePointersAsAddresses(*NewF, IsBuffer);
+  SmallVector<std::unique_ptr<BufferArgRewriter>, 8> Rewriters(F.arg_size());
+  SmallVector<bool, 8> NeedAddr(F.arg_size()), Collected(F.arg_size());
+  for (Argument &A : F.args())
+    if (IsBuffer(A)) {
+      auto &R = Rewriters[A.getArgNo()];
+      R = std::make_unique<BufferArgRewriter>(DL, A);
+      // A failure is reported at the argument's turn below.
+      if ((Collected[A.getArgNo()] = R->collect()))
+        NeedAddr[A.getArgNo()] = R->needsAddress(IsBuffer);
+    }
+  // A pointer argument whose address is used also passes it, after its offset.
+  Type *AddrTy = StructType::get(C, {Type::getInt64Ty(C), Type::getInt64Ty(C)});
   for (Argument &A : F.args()) {
     if (IsBuffer(A))
-      FieldTys.push_back(Type::getInt64Ty(C));
+      FieldTys.push_back(NeedAddr[A.getArgNo()] ? AddrTy : Type::getInt64Ty(C));
     else if (A.getType()->isIntegerTy(1) || isPlainDataTy(A.getType()))
       // Push constants have no booleans; a bool is passed as one byte.
       FieldTys.push_back(A.getType()->isIntegerTy(1) ? Type::getInt8Ty(C)
@@ -712,6 +833,7 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
   }
   // A load of each scalar field, the address of each aggregate one.
   SmallVector<Value *, 8> Fields;
+  SmallVector<Instruction *, 8> AddrFields(F.arg_size());
   if (!FieldTys.empty()) {
     auto *PCTy = StructType::create(C, FieldTys, NewF->getName().str() + ".pc");
     BasicBlock &Entry = NewF->getEntryBlock();
@@ -747,10 +869,59 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
     }
     for (auto [I, T] : enumerate(FieldTys)) {
       Value *Addr = B.CreateStructGEP(PCTy, Block, I);
-      Fields.push_back(T->isAggregateType() ? Addr : B.CreateLoad(T, Addr));
+      if (NeedAddr[I]) {
+        Type *I64 = B.getInt64Ty();
+        Fields.push_back(B.CreateLoad(I64, B.CreateStructGEP(AddrTy, Addr, 0)));
+        AddrFields[I] = B.CreateLoad(I64, B.CreateStructGEP(AddrTy, Addr, 1));
+      } else {
+        Fields.push_back(T->isAggregateType() ? Addr : B.CreateLoad(T, Addr));
+      }
     }
   }
-  scalarizeUnalignedVectorAccesses(*NewF);
+  auto FailUse = [&](BufferArgRewriter &R, Argument &A) {
+    std::string Use;
+    if (R.Unsupported)
+      Use = std::string(" by ") + R.Unsupported->getOpcodeName();
+    if (auto *CB = dyn_cast_or_null<CallBase>(R.Unsupported);
+        CB && CB->getCalledFunction())
+      Use += (" to " + CB->getCalledFunction()->getName()).str();
+    return Fail("unsupported use of pointer argument " + Twine(A.getArgNo()) +
+                Use);
+  };
+  // Addresses are used across arguments: first compare them, then the rest.
+  SmallPtrSet<ICmpInst *, 4> Crossed;
+  for (Argument &A : F.args()) {
+    BufferArgRewriter *R = Rewriters[A.getArgNo()].get();
+    if (!R)
+      continue;
+    if (!Collected[A.getArgNo()])
+      return FailUse(*R, A);
+    R->setFields(cast<Instruction>(Fields[A.getArgNo()]),
+                 AddrFields[A.getArgNo()]);
+  }
+  for (auto &R : Rewriters)
+    for (ICmpInst *Cmp : to_vector(R ? R->compares() : ArrayRef<ICmpInst *>())) {
+      Value *Op[2] = {Cmp->getOperand(0), Cmp->getOperand(1)};
+      if ((R->isLocal(Op[0]) && R->isLocal(Op[1])) || !Crossed.insert(Cmp).second)
+        continue;
+      Value *Addr[2] = {};
+      for (auto [Slot, V] : zip(Addr, Op))
+        for (auto &Q : Rewriters)
+          if (Q && (Slot = Q->addressOf(V)))
+            break;
+      if (!Addr[0] || !Addr[1])
+        continue;
+      Cmp->replaceAllUsesWith(IRBuilder<>(Cmp).CreateICmp(
+          Cmp->getPredicate(), Addr[0], Addr[1]));
+      for (auto &Q : Rewriters)
+        if (Q)
+          Q->forget(Cmp);
+      Cmp->eraseFromParent();
+    }
+  for (Argument &A : F.args())
+    if (BufferArgRewriter *R = Rewriters[A.getArgNo()].get();
+        R && !R->lowerIntegerUses())
+      return FailUse(*R, A);
   unsigned Binding = 0;
   for (Argument &A : F.args()) {
     Value *Field = Fields[A.getArgNo()];
@@ -773,18 +944,18 @@ static void lowerKernel(Function &F, ArrayRef<unsigned> FPWidths) {
           IRBuilder<>(Load->getNextNode()).CreateTrunc(Load, A.getType()));
       continue;
     }
-    BufferArgRewriter Rewriter(DL, A);
-    if (!Rewriter.run(*NewF, Binding++, cast<Instruction>(Field))) {
-      std::string Use;
-      if (Rewriter.Unsupported)
-        Use = std::string(" by ") + Rewriter.Unsupported->getOpcodeName();
-      if (auto *CB = dyn_cast_or_null<CallBase>(Rewriter.Unsupported);
-          CB && CB->getCalledFunction())
-        Use += (" to " + CB->getCalledFunction()->getName()).str();
-      return Fail("unsupported use of pointer argument " + Twine(A.getArgNo()) +
-                  Use);
-    }
+    BufferArgRewriter &Rewriter = *Rewriters[A.getArgNo()];
+    if (!Rewriter.run(*NewF, Binding++))
+      return FailUse(Rewriter, A);
   }
+  SetVector<Instruction *> Dead;
+  for (auto &R : Rewriters)
+    if (R)
+      Dead.insert_range(R->derived());
+  for (Instruction *I : Dead)
+    I->replaceAllUsesWith(PoisonValue::get(I->getType()));
+  for (Instruction *I : Dead)
+    I->eraseFromParent();
   SmallPtrSet<Function *, 8> Path, Done;
   if (std::string Msg = findUnsupported(*NewF, Path, Done); !Msg.empty())
     return Fail(Msg);
