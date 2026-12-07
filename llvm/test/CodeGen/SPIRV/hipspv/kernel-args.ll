@@ -65,8 +65,7 @@
 ; CHECK: store i64 %[[#LS64]], ptr addrspace(11)
 
 ; CHECK-LABEL: define spir_func void @wrapping()
-; CHECK: %[[#W:]] = add i64 %{{.*}}, -4
-; CHECK: %[[#WE:]] = ashr exact i64 %[[#W]], 2
+; CHECK: %[[#WE:]] = add i64 %{{.*}}, -1
 ; CHECK: %[[#WI:]] = add i64 %[[#WB:]], %[[#WE]]
 ; CHECK: call ptr addrspace(11) @llvm.spv.resource.getpointer{{.*}}, i64 %[[#WI]])
 ; CHECK: call ptr addrspace(11) @llvm.spv.resource.getpointer{{.*}}, i64 %[[#WB]])

@@ -435,6 +435,30 @@ private:
     return Offset[V] = Base;
   }
 
+  // Off divided by ElemSize term by term, or null unless Off is a sum of
+  // products by, and constants that are, multiples of ElemSize.
+  Value *unscaled(Value *Off, uint64_t ElemSize, IRBuilder<> &B,
+                  unsigned Depth = 0) {
+    Value *X, *Y;
+    const APInt *C;
+    // Signed: a negative offset or scale stays negative.
+    int64_t Size = ElemSize;
+    if (match(Off, m_APInt(C)))
+      return C->srem(Size) ? nullptr : B.getInt(C->sdiv(Size));
+    if (match(Off, m_Mul(m_Value(X), m_APInt(C)))) {
+      if (C->srem(Size))
+        return nullptr;
+      APInt Q = C->sdiv(Size);
+      return Q.isOne() ? X : B.CreateMul(X, B.getInt(Q));
+    }
+    if (Depth < 4 && match(Off, m_Add(m_Value(X), m_Value(Y)))) {
+      Value *XI = unscaled(X, ElemSize, B, Depth + 1);
+      Value *YI = XI ? unscaled(Y, ElemSize, B, Depth + 1) : nullptr;
+      return YI ? B.CreateAdd(XI, YI) : nullptr;
+    }
+    return nullptr;
+  }
+
   // The index of an element of ElemSize bytes at byte offset Off, or null if
   // Off is not provably a whole number of them. Wrapped intermediate offsets
   // are fine: an access in the buffer has an offset below the sign bit.
@@ -442,15 +466,11 @@ private:
     if (computeKnownBits(Off, DL).countMinTrailingZeros() < Log2_64(ElemSize))
       return nullptr;
     IRBuilder<> B(InsertPt);
-    // Undo the scaling of a GEP index rather than shift its product back; at
+    // Undo the scaling of GEP indices rather than shift their sum back; at
     // 64 bits the product of an index into a buffer cannot wrap.
-    Value *X;
-    const APInt *C;
-    if (Off->getType()->isIntegerTy(64) &&
-        match(Off, m_Mul(m_Value(X), m_APInt(C))) && C->urem(ElemSize) == 0) {
-      APInt Q = C->udiv(ElemSize);
-      return Q.isOne() ? X : B.CreateMul(X, B.getInt(Q));
-    }
+    if (Off->getType()->isIntegerTy(64))
+      if (Value *Idx = unscaled(Off, ElemSize, B))
+        return Idx;
     return B.CreateSExt(
         B.CreateAShr(Off, Log2_64(ElemSize), "", /*isExact=*/true),
         B.getInt64Ty());
